@@ -1,9 +1,8 @@
 from pymisp import *
 import config
-from collections import defaultdict
 import datetime
 import argparse
-from RequestManager import RequestManager
+from RequestManager import RequestManager, UploadError
 from RequestObject import RequestObject_Event, RequestObject_Indicator
 from constants import *
 import sys
@@ -16,16 +15,20 @@ from stix2 import parse, exceptions
 import requests
 import uuid
 
+# The code from here up to "Entry point" is the same in script.py and AzureFunction/MISP2Sentinel/__init__.py.
+# Keep both copies in sync.
+
 if config.misp_verifycert is False:
     import urllib3
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
 
 def already_in_sentinel(stix_pattern, session):
     pattern = stix_pattern.split('=')[0].strip().replace('[', '').replace(']', '').replace(":value", "")
     if "hashes" in pattern:
         pattern = pattern.split(":")[0].strip()
     value = stix_pattern.split('=')[1].strip().replace('[', '').replace(']', '')
-    
+
     if not session:
         return False
 
@@ -378,50 +381,28 @@ def init_decaying_cache(misp, event_uuid=None):
     return decaying_cache
 
 
-def get_decaying_score(attribute_uuid, decaying_cache):
-    if not decaying_cache:
-        return None
-    return decaying_cache.get(attribute_uuid, None)
-
-
-def get_misp_events_upload_indicators(event_uuid=None):
+def collect_misp_indicators(event_uuid=None):
+    """Fetch the MISP events and convert their attributes to STIX indicators.
+    The result does not depend on the Sentinel workspace, so it can be uploaded to several workspaces."""
     misp = PyMISP(config.misp_domain, config.misp_key, config.misp_verifycert, False)
-    
+
     if event_uuid:
         misp_event_filters = {"uuid": event_uuid}
         logger.info("Using event UUID filter: {}".format(event_uuid))
     else:
         misp_event_filters = config.misp_event_filters
 
-    use_decaying_score = False
     decaying_cache = None
     if config.misp_decaying_score_as_confidence or config.misp_decaying_score_threshold is not None:
-        use_decaying_score = True
         decaying_cache = init_decaying_cache(misp, event_uuid)
-    
+
     logger.debug("Query MISP for events")
     remaining_misp_pages = True
-    indicator_count = 0
-    indicator_count_match_sentinel = 0
-    indicator_values = []
+    indicators = []
+    indicator_values = set()
     misp_page = 1
 
-    sentinel_session = None
-    sentinel_headers_expiry = 0
-    if config.ms_check_if_exist_in_sentinel:
-        rm = RequestManager(0, logger, config.ms_auth[TENANT])
-        sentinel_session, sentinel_headers_expiry = _get_sentinel_session(rm)
-        if not sentinel_session:
-            logger.error("Could not get Sentinel access token for existing indicator check")
-
-    if config.write_parsed_indicators:
-        # Clear existing parsed indicators file
-        with open(PARSED_INDICATORS_FILE_NAME, "w") as fp:
-            fp.write("")
-
     while remaining_misp_pages:
-        result_set = []
-
         try:
             if "limit" in misp_event_filters:
                 result = misp.search(controller='events', return_format='json', **misp_event_filters)
@@ -429,102 +410,179 @@ def get_misp_events_upload_indicators(event_uuid=None):
             else:
                 result = misp.search(controller='events', return_format='json', **misp_event_filters, limit=config.misp_event_limit_per_page, page=misp_page)
 
-            if len(result) > 0:
-                logger.info("Received MISP events page {} with {} events".format(misp_page, len(result)))
-                for event in result:
-                    misp_event = RequestObject_Event(event["Event"], logger, config.misp_flatten_attributes)
-
-                    if config.write_parsed_eventid:
-                        logger.info("Processing event {} {}".format(event["Event"]["id"], event["Event"]["info"]))
-
-                    for element in misp_event.flatten_attributes:
-                        if element["value"] not in indicator_values:
-                            if element.get("to_ids", False) and \
-                                        element.get("type", "") in UPLOAD_INDICATOR_MISP_ACCEPTED_TYPES:
-
-                                decaying_score = None
-                                if use_decaying_score:
-                                    decaying_score = get_decaying_score(element.get("uuid", ""), decaying_cache)
-                                    if (
-                                        config.misp_decaying_score_threshold is not None
-                                        and decaying_score is not None
-                                        and decaying_score <= config.misp_decaying_score_threshold
-                                    ):
-                                        if config.verbose_log:
-                                                logger.debug("Skipping indicator {} due to low decay score ({})".format(
-                                                    element.get("value"), decaying_score
-                                                ))
-                                        continue
-
-                                misp_indicator = RequestObject_Indicator(element, misp_event, logger)
-                                if config.misp_decaying_score_as_confidence and decaying_score is not None:
-                                    misp_indicator.confidence = max(0, min(100, int(round(decaying_score))))
-                                #print(misp_indicator._get_dict())
-                                if misp_indicator.valid_until:
-                                    try:
-                                        vu_dt = datetime.datetime.strptime(misp_indicator.valid_until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-                                    except Exception:
-                                        try:
-                                            vu_dt = datetime.datetime.fromisoformat(misp_indicator.valid_until.replace('Z', '+00:00'))
-                                        except Exception:
-                                            logger.debug("Unable to parse valid_until {}, skipping indicator {}".format(misp_indicator.valid_until, element["value"]))
-                                            continue
-                                    if vu_dt <= datetime.datetime.now(datetime.timezone.utc):
-                                        logger.debug("Skipping indicator because valid_until is in the past: {} {}".format(misp_indicator.valid_until, element["value"]))
-                                        continue
-
-                                if misp_indicator.pattern is not None:
-                                    is_custom = element.get("type", "") in MISP_CUSTOM_ATTRIBUTE
-                                    try:
-                                        if not is_custom:
-                                            parsed = parse(misp_indicator._get_dict(), allow_custom=False)
-                                        skip_to_sentinel = False
-                                        if config.ms_check_if_exist_in_sentinel:
-                                            sentinel_headers_expiry = _refresh_sentinel_session(sentinel_session, sentinel_headers_expiry, rm)
-                                            start_time = datetime.datetime.now(datetime.timezone.utc)
-                                            in_sentinel = already_in_sentinel(misp_indicator.pattern, sentinel_session)
-                                            end_time = datetime.datetime.now(datetime.timezone.utc)
-                                            duration = end_time - start_time
-                                            logger.debug("already_in_sentinel check duration for {} {}".format(misp_indicator.pattern, str(duration)))
-                                            if in_sentinel:
-                                                skip_to_sentinel = True
-                                                indicator_count_match_sentinel += 1
-                                                logger.info("Skipping indicator already in Sentinel: {}".format(misp_indicator.pattern))
-                                        if not skip_to_sentinel:
-                                            if config.verbose_log:
-                                                logger.debug("Add {} to list of indicators to upload".format(misp_indicator.pattern))
-                                                if config.misp_decaying_score_as_confidence:
-                                                    logger.debug("Confidence from decaying score: {}".format(misp_indicator.confidence))
-                                            result_set.append(misp_indicator._get_dict())
-                                            indicator_values.append(element["value"])
-                                    except exceptions.STIXError as e:
-                                        logger.error("Skipping invalid STIX indicator {} : {} from MISP event {} .".format(e, element.get("value", ""), misp_event.id))
-
-                logger.info("Processed {} indicators".format(len(result_set)))
-                indicator_count = indicator_count + len(result_set)
-                misp_page += 1
-            else:
+            if len(result) == 0:
                 remaining_misp_pages = False
+                continue
 
-            if config.dry_run:
-                logger.info("Dry run. Not uploading to Sentinel")
-                if config.write_parsed_indicators:
-                    write_parsed_indicators(result_set)
-            else:
-                with RequestManager(len(result_set), logger, config.ms_auth[TENANT]) as request_manager:
-                    logger.info("Start uploading indicators")
-                    request_manager.upload_indicators(result_set)
-                    logger.info("Finished uploading indicators")
-                    if config.write_parsed_indicators:
-                        write_parsed_indicators(result_set)
+            logger.info("Received MISP events page {} with {} events".format(misp_page, len(result)))
+            page_count = 0
+            for event in result:
+                misp_event = RequestObject_Event(event["Event"], logger, config.misp_flatten_attributes)
+
+                if config.write_parsed_eventid:
+                    logger.info("Processing event {} {}".format(event["Event"]["id"], event["Event"]["info"]))
+
+                for element in misp_event.flatten_attributes:
+                    if element["value"] in indicator_values:
+                        continue
+                    if not (element.get("to_ids", False) and element.get("type", "") in UPLOAD_INDICATOR_MISP_ACCEPTED_TYPES):
+                        continue
+
+                    decaying_score = decaying_cache.get(element.get("uuid", "")) if decaying_cache else None
+                    if (
+                        config.misp_decaying_score_threshold is not None
+                        and decaying_score is not None
+                        and decaying_score <= config.misp_decaying_score_threshold
+                    ):
+                        if config.verbose_log:
+                            logger.debug("Skipping indicator {} due to low decay score ({})".format(element.get("value"), decaying_score))
+                        continue
+
+                    misp_indicator = RequestObject_Indicator(element, misp_event, logger)
+                    if config.misp_decaying_score_as_confidence and decaying_score is not None:
+                        misp_indicator.confidence = max(0, min(100, int(round(decaying_score))))
+
+                    if misp_indicator.valid_until:
+                        try:
+                            vu_dt = datetime.datetime.strptime(misp_indicator.valid_until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+                        except Exception:
+                            try:
+                                vu_dt = datetime.datetime.fromisoformat(misp_indicator.valid_until.replace('Z', '+00:00'))
+                            except Exception:
+                                logger.debug("Unable to parse valid_until {}, skipping indicator {}".format(misp_indicator.valid_until, element["value"]))
+                                continue
+                        if vu_dt <= datetime.datetime.now(datetime.timezone.utc):
+                            logger.debug("Skipping indicator because valid_until is in the past: {} {}".format(misp_indicator.valid_until, element["value"]))
+                            continue
+
+                    if misp_indicator.pattern is None:
+                        continue
+
+                    is_custom = element.get("type", "") in MISP_CUSTOM_ATTRIBUTE
+                    try:
+                        if not is_custom:
+                            parse(misp_indicator._get_dict(), allow_custom=False)
+                    except exceptions.STIXError as e:
+                        logger.error("Skipping invalid STIX indicator {} : {} from MISP event {} .".format(e, element.get("value", ""), misp_event.id))
+                        continue
+
+                    if config.verbose_log:
+                        logger.debug("Add {} to list of indicators to upload".format(misp_indicator.pattern))
+                        if config.misp_decaying_score_as_confidence:
+                            logger.debug("Confidence from decaying score: {}".format(misp_indicator.confidence))
+                    indicators.append(misp_indicator._get_dict())
+                    indicator_values.add(element["value"])
+                    page_count += 1
+
+            logger.info("Processed {} indicators from page {} ({} in total)".format(page_count, misp_page, len(indicators)))
+            misp_page += 1
         except Exception as e:
             remaining_misp_pages = False
-            logger.error("Error when processing data from MISP {} - {} - {}".format(e, sys.exc_info()[2].tb_lineno, sys.exc_info()[1]))
+            logger.error("Error when processing data from MISP {} - {} - {}. Continuing with the {} indicators collected so far.".format(
+                e, sys.exc_info()[2].tb_lineno, sys.exc_info()[1], len(indicators)))
 
-    return indicator_count, indicator_count_match_sentinel
+    return indicators
+
+
+def upload_to_sentinel(indicators):
+    """Upload the indicators to the Sentinel workspace in config.ms_auth.
+    Returns (to_upload, accepted, rejected, skipped): the number of indicators selected for upload, accepted
+    and rejected by Sentinel, and skipped because they were already in Sentinel.
+    Raises UploadError when Sentinel stops accepting requests."""
+    indicator_count_match_sentinel = 0
+
+    if config.ms_check_if_exist_in_sentinel:
+        rm = RequestManager(0, logger, config.ms_auth[TENANT])
+        sentinel_session, sentinel_headers_expiry = _get_sentinel_session(rm)
+        if not sentinel_session:
+            logger.error("Could not get Sentinel access token for existing indicator check")
+        to_upload = []
+        for indicator in indicators:
+            if sentinel_session:
+                sentinel_headers_expiry = _refresh_sentinel_session(sentinel_session, sentinel_headers_expiry, rm)
+            start_time = datetime.datetime.now(datetime.timezone.utc)
+            in_sentinel = already_in_sentinel(indicator["pattern"], sentinel_session)
+            duration = datetime.datetime.now(datetime.timezone.utc) - start_time
+            logger.debug("already_in_sentinel check duration for {} {}".format(indicator["pattern"], str(duration)))
+            if in_sentinel:
+                indicator_count_match_sentinel += 1
+                logger.info("Skipping indicator already in Sentinel: {}".format(indicator["pattern"]))
+                continue
+            to_upload.append(indicator)
+    else:
+        to_upload = indicators
+
+    if config.write_parsed_indicators:
+        write_parsed_indicators(to_upload)
+
+    accepted, rejected = 0, 0
+    if config.dry_run:
+        logger.info("Dry run. Not uploading {} indicators to Sentinel".format(len(to_upload)))
+    elif to_upload:
+        with RequestManager(len(to_upload), logger, config.ms_auth[TENANT]) as request_manager:
+            logger.info("Start uploading {} indicators".format(len(to_upload)))
+            accepted, rejected = request_manager.upload_indicators(to_upload)
+            logger.info("Finished uploading indicators: {} accepted, {} rejected".format(accepted, rejected))
+    else:
+        logger.info("No indicators to upload")
+
+    return len(to_upload), accepted, rejected, indicator_count_match_sentinel
+
+
+def sync_to_sentinel(indicators, verify_toids, delete_outdated, run_start):
+    """Run the selected cleanups and upload the indicators to the Sentinel workspace in config.ms_auth,
+    then log the run statistics."""
+    if verify_toids:
+        logger.info("Running to_ids verification")
+        toids_deleted, toids_not_found = verify_recent_toids_change()
+    else:
+        toids_deleted, toids_not_found = 0, 0
+
+    if delete_outdated:
+        logger.info("Running outdated indicator cleanup")
+        outdated_deleted, outdated_failed = delete_outdated_indicators()
+    else:
+        outdated_deleted, outdated_failed = 0, 0
+
+    logger.info("Using Microsoft Upload Indicator API")
+    to_upload, accepted, rejected, indicator_count_match_sentinel = upload_to_sentinel(indicators)
+    if config.ms_check_if_exist_in_sentinel:
+        logger.info("Skipped {} MISP indicators because they were already in Sentinel".format(indicator_count_match_sentinel))
+
+    duration = datetime.datetime.now(datetime.timezone.utc) - run_start
+    logger.info("====== Run statistics ======")
+    logger.info("  Duration                              : {}".format(str(duration).split(".")[0]))
+    logger.info("  Dry run                               : {}".format(bool(config.dry_run)))
+    logger.info("  Indicators selected for upload        : {}".format(to_upload))
+    if not config.dry_run:
+        logger.info("  Indicators accepted / rejected        : {} / {}".format(accepted, rejected))
+    if config.ms_check_if_exist_in_sentinel:
+        logger.info("  Indicators skipped (already present)  : {}".format(indicator_count_match_sentinel))
+    if verify_toids:
+        logger.info("  to_ids deletions (deleted/not found)  : {} / {}".format(toids_deleted, toids_not_found))
+    if delete_outdated:
+        logger.info("  Outdated deletions (deleted/failed)   : {} / {}".format(outdated_deleted, outdated_failed))
+    logger.info("============================")
 
 
 def init_configuration():
+    """Check the required settings and set defaults for optional settings that older config.py files lack.
+    Returns True when config.py still uses old setting names."""
+    config_mapping = {
+        "graph_auth": "ms_auth",
+        "targetProduct": "ms_target_product",
+        "action": "ms_action",
+        "passiveOnly": "ms_passiveonly",
+        "defaultConfidenceLevel": "default_confidence"
+    }
+
+    use_old_config = False
+    for old_value in config_mapping:
+        if hasattr(config, old_value):
+            p = getattr(config, old_value)
+            setattr(config, config_mapping[old_value], p)
+            use_old_config = True
+
     if not hasattr(config, "log_file"):
         sys.exit("Exiting. No log file configuration setting found (log_file).")
     if not (hasattr(config, "misp_domain") and hasattr(config, "misp_key") and hasattr(config, "misp_verifycert")):
@@ -533,6 +591,10 @@ def init_configuration():
         sys.exit("Exiting. No Microsoft authentication configuration setting found (ms_auth).")
     if not hasattr(config, "ms_useragent"):
         config.ms_useragent = "MISP-1.0"
+    if not hasattr(config, "ms_upload_max_retries"):
+        config.ms_upload_max_retries = 5
+    if not hasattr(config, "ms_upload_timeout"):
+        config.ms_upload_timeout = 120
     if not hasattr(config, "default_confidence"):
         config.default_confidence = 50
     if not hasattr(config, "ms_passiveonly"):
@@ -551,6 +613,8 @@ def init_configuration():
         config.sentinel_write_response = False
     if not hasattr(config, "write_parsed_eventid"):
         config.write_parsed_eventid = False
+    if not hasattr(config, "parsed_indicators_file"):
+        config.parsed_indicators_file = "parsed_indicators.txt"
     if not hasattr(config, "misp_flatten_attributes"):
         config.misp_flatten_attributes = True
     if not hasattr(config, "sourcesystem"):
@@ -561,19 +625,27 @@ def init_configuration():
         config.remove_pipe_from_misp_attribute = True
     if not hasattr(config, "ms_check_if_exist_in_sentinel"):
         config.ms_check_if_exist_in_sentinel = False
-    if not hasattr(config, "timeframe_toids_change"):
-        config.timeframe_toids_change = "1d"
     if not hasattr(config, "ms_delete_api_version"):
         config.ms_delete_api_version = "2025-09-01"
+    if not hasattr(config, "timeframe_toids_change"):
+        config.timeframe_toids_change = "1d"
+    if not hasattr(config, "enable_verify_toids_change"):
+        config.enable_verify_toids_change = False
+    if not hasattr(config, "enable_delete_outdated_indicators"):
+        config.enable_delete_outdated_indicators = False
     if not hasattr(config, "misp_decaying_score_as_confidence"):
         config.misp_decaying_score_as_confidence = False
     if not hasattr(config, "misp_decaying_score_threshold"):
         config.misp_decaying_score_threshold = None
     if not hasattr(config, "misp_decaying_model"):
         config.misp_decaying_model = 1
+    if not hasattr(config, "days_to_expire_start"):
+        config.days_to_expire_start = "current_date"
+    config.days_to_expire_start = config.days_to_expire_start.strip().lower()
+    if config.days_to_expire_start not in ("current_date", "valid_from"):
+        sys.exit("Exiting. days_to_expire_start must be 'current_date' or 'valid_from', got '{}'.".format(config.days_to_expire_start))
 
-
-global _build_logger
+    return use_old_config
 
 
 def _build_logger():
@@ -581,6 +653,9 @@ def _build_logger():
     logger.setLevel(logging.INFO)
     if config.verbose_log:
         logger.setLevel(logging.DEBUG)
+    if logger.handlers:
+        # The Azure Function calls this on every run; a warm worker reuses the logger of the previous run
+        return logger
     ch = logging.FileHandler(config.log_file, mode="a")
     ch.setLevel(logging.INFO)
     if config.verbose_log:
@@ -591,10 +666,16 @@ def _build_logger():
 
     return logger
 
+
 def write_parsed_indicators(parsed_indicators):
     json_formatted_str = json.dumps(parsed_indicators, indent=4)
-    with open(PARSED_INDICATORS_FILE_NAME, "a") as fp:
+    with open(config.parsed_indicators_file, "w") as fp:
         fp.write(json_formatted_str)
+
+
+##################################################################################
+# Entry point: command line script
+##################################################################################
 
 def main():
     parser = argparse.ArgumentParser(description="MISP to Microsoft Sentinel indicator sync")
@@ -617,44 +698,23 @@ def main():
             logger.error("Invalid UUID parameter provided: {}. Exiting.".format(args.uuid))
             sys.exit(1)
 
-    if args.verify_recent_toids_change:
-        logger.info("Running to_ids verification")
-        toids_deleted, toids_not_found = verify_recent_toids_change()
-    else:
-        toids_deleted, toids_not_found = 0, 0
-
-    if args.delete_outdated_indicators:
-        logger.info("Running outdated indicator cleanup")
-        outdated_deleted, outdated_failed = delete_outdated_indicators()
-    else:
-        outdated_deleted, outdated_failed = 0, 0
-
     logger.info("Fetching and parsing data from MISP {}".format(config.misp_domain))
-    logger.info("Using Microsoft Upload Indicator API")
-    total_indicators, indicator_count_match_sentinel = get_misp_events_upload_indicators(event_uuid)
-    logger.info("Pushed {} indicators from MISP to Sentinel".format(total_indicators))
-    if config.ms_check_if_exist_in_sentinel:
-        logger.info("Skipped {} MISP indicators because they were already in Sentinel".format(indicator_count_match_sentinel))
+    indicators = collect_misp_indicators(event_uuid)
+    logger.info("Received {} indicators from MISP".format(len(indicators)))
 
-    duration = datetime.datetime.now(datetime.timezone.utc) - run_start
-    logger.info("====== Run statistics ======")
-    logger.info("  Duration                              : {}".format(str(duration).split(".")[0]))
-    logger.info("  Dry run                               : {}".format(bool(config.dry_run)))
-    logger.info("  Indicators pushed to Sentinel         : {}".format(total_indicators))
-    if config.ms_check_if_exist_in_sentinel:
-        logger.info("  Indicators skipped (already present)  : {}".format(indicator_count_match_sentinel))
-    if args.verify_recent_toids_change:
-        logger.info("  to_ids deletions (deleted/not found)  : {} / {}".format(toids_deleted, toids_not_found))
-    if args.delete_outdated_indicators:
-        logger.info("  Outdated deletions (deleted/failed)   : {} / {}".format(outdated_deleted, outdated_failed))
-    logger.info("============================")
+    try:
+        sync_to_sentinel(indicators, args.verify_recent_toids_change, args.delete_outdated_indicators, run_start)
+    except UploadError:
+        # Already logged by RequestManager
+        logger.error("Stopped uploading: Sentinel did not accept the upload requests")
+        sys.exit(1)
 
 
 if __name__ == '__main__':
-    logger = _build_logger()    
+    logger = _build_logger()
     logger.info("====== Start MISP2Sentinel ======")
     logger.info("Initializing configuration")
-    init_configuration()
+    if init_configuration():
+        logger.info("You're using an older configuration setting. Update config.py to the new configuration setting.")
     main()
     logger.info("====== End MISP2Sentinel ======")
-

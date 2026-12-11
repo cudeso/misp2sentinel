@@ -77,8 +77,6 @@ USER_AGENT = 'user-agent'
 ACCESS_TOKEN = 'access_token'
 WORKSPACE_ID = 'workspace_id'
 
-LOG_DIRECTORY_NAME = '/tmp/logs'
-PARSED_INDICATORS_FILE_NAME = '/tmp/parsed_indicators.txt'
 UPLOAD_INDICATOR_API_ACCEPTED_TYPES = ['indicator']
 UPLOAD_INDICATOR_MISP_ACCEPTED_TYPES = list(MISP_ACTIONABLE_TYPES) + list(MISP_CUSTOM_ATTRIBUTE)
 TLP_MARKING_OBJECT_DEFINITION={"tlp:white": "marking-definition--613f2e26-407d-48c7-9eca-b8e91df99dc9",

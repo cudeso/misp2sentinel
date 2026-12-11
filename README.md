@@ -119,12 +119,15 @@ ms_api_version = "2024-02-01-preview"
 ms_delete_api_version = "2025-09-01"
 ms_max_indicators_request = 100     # Maximum indicators per request (max 100)
 ms_max_requests_minute = 100        # Maximum requests per minute (max 100)
+ms_upload_max_retries = 5           # Retries after HTTP 429, HTTP 5xx or a timeout
+ms_upload_timeout = 120             # Seconds to wait for an answer to an upload request
 ```
 
 - `ms_api_version`: The STIX objects upload API version. Leave this at `"2024-02-01-preview"`.
 - `ms_delete_api_version`: The management API version used by `--verify-recent-toids-change`, `--delete-outdated-indicators` and `delete-from-azure.py`. Leave this at `"2025-09-01"` unless Microsoft publishes a newer stable version.
 - `ms_max_indicators_request`: How many indicators to include in a single API call. The API allows at most 100.
 - `ms_max_requests_minute`: How many API calls to make per minute. The API allows at most 100. Combined, these settings give a maximum throughput of roughly 10,000 indicators per minute.
+- `ms_upload_max_retries` and `ms_upload_timeout`: An upload request that is rate limited (HTTP 429), fails with a server error (HTTP 5xx) or times out after `ms_upload_timeout` seconds is retried up to `ms_upload_max_retries` times. Any other error, such as HTTP 403 when the app registration lacks permissions on the workspace, stops the upload.
 
 ### MISP settings
 
@@ -166,7 +169,7 @@ misp_event_filters = {
 misp_event_limit_per_page = 500
 ```
 
-This setting controls how many events are fetched per MISP query. Lower it if the script consumes too much memory.
+This setting controls how many events are fetched per MISP query. Lower it if the MISP responses are too large. The script collects all indicators before it uploads them, so the total memory use grows with the number of indicators in scope.
 
 ### Indicator expiry
 
@@ -238,7 +241,8 @@ sourcesystem = "MISP"               # Source system name sent to Sentinel
 verbose_log = False                 # Enable debug-level logging
 log_file = "misp2sentinel.log"      # Path to the log file
 dry_run = False                     # Process indicators without uploading them
-write_parsed_indicators = False     # Write parsed indicators to parsed_indicators.txt
+write_parsed_indicators = False     # Write parsed indicators to parsed_indicators_file
+parsed_indicators_file = "parsed_indicators.txt"  # Path for write_parsed_indicators
 write_parsed_eventid = False        # Log event IDs being processed
 sentinel_write_response = False     # Write Sentinel API responses to sentinel_response.txt
 remove_pipe_from_misp_attribute = True  # Strip composite attributes (e.g. filename|sha256) to the first value
@@ -500,7 +504,7 @@ This means the Azure authentication failed. Double-check that `tenant`, `client_
 
 ### Getting copies of requests and responses
 
-- Set `write_parsed_indicators = True` to write the STIX indicators sent to Sentinel to `parsed_indicators.txt`. This file is overwritten on each run.
+- Set `write_parsed_indicators = True` to write the STIX indicators sent to Sentinel to the file set in `parsed_indicators_file` (default `parsed_indicators.txt`). This file is overwritten on each run.
 - Set `sentinel_write_response = True` to write error responses from Sentinel to `sentinel_response.txt`.
 
 ### Help with MISP event filters

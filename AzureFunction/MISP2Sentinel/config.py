@@ -60,6 +60,8 @@ else:
 
 ms_max_indicators_request = 100     # Throttle max: 100 indicators per request
 ms_max_requests_minute = 100        # Throttle max: 100 requests per minute
+ms_upload_max_retries = 5           # Retries for an upload request after HTTP 429, HTTP 5xx or a timeout
+ms_upload_timeout = 120             # Seconds to wait for Sentinel to answer an upload request
 ms_useragent = 'MISP-1.0'
 ms_target_product = 'Azure Sentinel'    # targetProduct
 ms_api_version = "2024-02-01-preview"       # Upload Indicators API version
@@ -110,6 +112,7 @@ timeframe_toids_change = os.getenv('timeframe_toids_change', '1d')
 log_file = "/tmp/misp2sentinel.log"
 verbose_log = False
 write_parsed_indicators = False      # Upload Indicators only
+parsed_indicators_file = "/tmp/parsed_indicators.txt"
 
 # Graph API only settings
 ignore_localtags = True 
@@ -119,8 +122,19 @@ write_post_json = False
 
 # IOC settings
 default_confidence = 50
+
+# MISP decaying model (optional)
+misp_decaying_model = os.getenv('misp_decaying_model', '1').strip()        # Decaying model ID, see https://<misp>/decayingModel/index
+misp_decaying_score_as_confidence = os.getenv('misp_decaying_score_as_confidence', 'False').strip().lower() == 'true'   # Use the decay score as Sentinel confidence
+# Empty disables filtering; a value >= 0 excludes indicators with a decay score <= that value
+_misp_decaying_score_threshold_raw = os.getenv('misp_decaying_score_threshold', '').strip()
+try:
+    misp_decaying_score_threshold = float(_misp_decaying_score_threshold_raw) if _misp_decaying_score_threshold_raw else None
+except ValueError:
+    raise RuntimeError("Error parsing misp_decaying_score_threshold. Leave it empty or set a number.")
+
 days_to_expire = 30
-days_to_expire_start = "current_date" # Upload Indicators API only. Start counting from "valid_from" | "current_date" ; 
+days_to_expire_start = os.getenv('days_to_expire_start', 'current_date')   # Start counting from "valid_from" | "current_date"
 days_to_expire_mapping = {          # Upload indicators API only. Mapping for expiration of specific indicator types
                         "ipv4-addr": 180,
                         "ipv6-addr": 180,

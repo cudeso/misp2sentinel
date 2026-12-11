@@ -1,9 +1,14 @@
-import MISP2Sentinel.config as config
-from MISP2Sentinel.constants import *
 from datetime import datetime, timedelta, timezone
 import json
 import ipaddress
 import uuid
+
+if __package__:     # Azure Function: imported as part of the MISP2Sentinel package
+    from . import config
+    from .constants import *
+else:               # script.py
+    import config
+    from constants import *
 
 
 class RequestObject_Indicator:

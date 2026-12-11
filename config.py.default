@@ -40,6 +40,8 @@ ms_api_version = "2024-02-01-preview"           # STIX Objects upload API versio
 ms_delete_api_version = "2025-09-01"            # Management API version used to delete indicators
 ms_max_indicators_request = 100     # Max 100 indicators per request
 ms_max_requests_minute = 100        # Max 100 requests per minute
+ms_upload_max_retries = 5           # Retries for an upload request after HTTP 429, HTTP 5xx or a timeout
+ms_upload_timeout = 120             # Seconds to wait for Sentinel to answer an upload request
 
 
 ####
@@ -91,7 +93,8 @@ days_to_expire_ignore_misp_last_seen = True  # Ignore MISP last_seen and calcula
 #
 log_file = "/tmp/misp2sentinel.log"
 verbose_log = False
-write_parsed_indicators = False     # Write parsed indicators to parsed_indicators.txt
+write_parsed_indicators = False     # Write parsed indicators to parsed_indicators_file
+parsed_indicators_file = "parsed_indicators.txt"
 write_parsed_eventid = False        # Log event IDs being processed
 sentinel_write_response = False     # Write Sentinel error responses to sentinel_response.txt
 dry_run = False                     # Process indicators without uploading

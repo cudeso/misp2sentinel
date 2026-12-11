@@ -68,6 +68,18 @@ Add the following variables:
 | `timerTriggerSchedule` | Cron expression for the schedule, e.g. `0 */2 * * *` (every two hours). See [Timer trigger for Azure Functions](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-timer?tabs=python-v2%2Cin-process&pivots=programming-language-python). |
 | `local_mode` | Set to `True` to skip TLS verification when talking to MISP (self-signed certificates). Defaults to `False`. |
 
+The following variables are **optional**:
+
+| Variable | Value |
+|----------|-------|
+| `days_to_expire_start` | Start counting `days_to_expire` from `current_date` (every run extends the lifetime of indicators that are still in MISP) or from `valid_from` (the MISP attribute timestamp; indicators age out even if they remain in MISP). Defaults to `current_date`. |
+| `TENANT_START`, `TENANT_END` | Process only a range of the `tenants` array (see [Multi-tenant support](#multi-tenant-support)). |
+| `misp_decaying_score_threshold` | Exclude indicators with a MISP decay score lower than or equal to this value. Empty (default) disables decay-based filtering. |
+| `misp_decaying_score_as_confidence` | Set to `True` to use the MISP decay score as the Sentinel confidence. Defaults to `False`. |
+| `misp_decaying_model` | ID of the MISP decaying model used for the scores (see `https://<misp>/decayingModel/index`). Defaults to `1`. |
+
+Enabling either decay setting adds a MISP query for the decay scores of all `to_ids` attributes of the accepted types, so expect a longer run on large MISP instances.
+
 The following variables are **optional** and only required if you enable the indicator cleanup features (see [Indicator cleanup](#indicator-cleanup)):
 
 | Variable | Value |
@@ -120,6 +132,15 @@ https://login.microsoftonline.com/common/adminconsent?client_id=<APP_CLIENT_ID>&
 
 Add a redirect URI (e.g. `https://portal.azure.com`) to the app registration, then add additional entries to the `tenants` secret.
 
+How a run handles multiple tenants:
+
+- **Validation first.** The `tenants` value must be a non-empty JSON array, and every entry needs non-empty `tenantId`, `id`, `secret` and `workspaceId` values. An invalid configuration stops the run before MISP is queried.
+- **MISP is queried once.** The indicators are fetched and converted once, then uploaded to each selected tenant. All indicators are held in memory for the run.
+- **Tenant ranges.** Set `TENANT_START` and/or `TENANT_END` to process only part of the array. Positions start at 1 and are inclusive: `TENANT_START=3` and `TENANT_END=5` process entries 3, 4 and 5. Use this to split many tenants over several function apps or schedules so that a run stays within the function timeout.
+- **Failures are isolated.** An error for one tenant (for example an invalid client secret) is logged and the run continues with the next tenant. An upload that Sentinel refuses (for example HTTP 403 because of missing permissions) also counts as a failure for that tenant. The log ends with a summary line listing the tenants that succeeded and those that failed.
+
+The cleanup features and `ms_check_if_exist_in_sentinel` use the global `subscription_id`, `resource_group_name` and `workspace_name` settings, not per-tenant values. Do not enable them when the `tenants` array holds more than one workspace.
+
 ## Indicator cleanup
 
 The Azure Function can also delete indicators from Sentinel, mirroring the standalone script's `--verify-recent-toids-change` and `--delete-outdated-indicators` options. Both are **opt-in** and run before the upload phase on every scheduled invocation.
@@ -135,7 +156,8 @@ Use `dry_run=True` first to confirm the expected scope. Statistics for both feat
 ====== Run statistics ======
   Duration                              : 0:00:42
   Dry run                               : False
-  Indicators pushed to Sentinel         : 1234
+  Indicators selected for upload        : 1234
+  Indicators accepted / rejected        : 1230 / 4
   to_ids deletions (deleted/not found)  : 5 / 2
   Outdated deletions (deleted/failed)   : 41 / 0
 ============================
