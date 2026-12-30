@@ -327,12 +327,12 @@ def init_decaying_cache(misp, event_uuid=None):
     remaining_misp_pages = True
     page_size = 10000
     missing_score_count = 0
+    configured_model_id = str(config.misp_decaying_model)
 
     while remaining_misp_pages:
         search_kwargs = dict(
             controller='attributes',
             to_ids=1,
-            decayingModel=str(config.misp_decaying_model),
             includeDecayScore=True,
             type_attribute=list(UPLOAD_INDICATOR_MISP_ACCEPTED_TYPES),
             return_format='json',
@@ -363,9 +363,16 @@ def init_decaying_cache(misp, event_uuid=None):
                 continue
 
             score = None
-            try:
-                score = float(attribute.get("decay_score", [{}])[0].get("score"))
-            except (TypeError, ValueError, IndexError, AttributeError):
+            for decay in attribute.get("decay_score") or []:
+                model = decay.get("DecayingModel") or {}
+                if str(model.get("id")) == configured_model_id:
+                    try:
+                        score = float(decay.get("score"))
+                    except (TypeError, ValueError):
+                        score = None
+                    break
+
+            if score is None:
                 missing_score_count += 1
 
             current_score = decaying_cache.get(attribute_uuid)
